@@ -1,5 +1,7 @@
 import os
+import time
 import uuid
+import asyncio
 import tempfile
 import subprocess
 import shutil
@@ -17,7 +19,12 @@ from pptx.util import Pt
 
 app = FastAPI(title="GoToSlide - Synchronized Editor")
 
+# session_id -> {"path": str, "created_at": float}
 SESSION_CACHE = {}
+
+# How long an uploaded session (and its temp files) is kept around before cleanup
+SESSION_TTL_SECONDS = 60 * 60          # 1 hour
+CLEANUP_INTERVAL_SECONDS = 15 * 60     # sweep every 15 minutes
 
 # -------------------------------------------------------------------
 # HELPER: LOCATE LIBREOFFICE
@@ -80,7 +87,7 @@ def extract_theme_palette(pptx_path: str) -> dict:
 def get_exact_run_color(run, palette: dict, default_color="#595959") -> str:
     if not run or not hasattr(run, "font") or not run.font.color:
         return default_color
-    
+
     color_obj = run.font.color
     try:
         if color_obj.rgb:
@@ -135,13 +142,60 @@ def resolve_paragraph_alignment(paragraph, shape):
     return "left"
 
 # -------------------------------------------------------------------
-# LAYER 1: CLEAN BLANK BASE BACKGROUND GENERATOR
+# GROUP TRANSFORM RESOLUTION
 # -------------------------------------------------------------------
-def render_blank_slide_background(pptx_path: str, slide_index: int, output_dir: str) -> str:
+# Shapes nested inside a PowerPoint <p:grpSp> (a Group) store their position
+# in the GROUP's own internal coordinate grid (chOff/chExt), not the slide's
+# coordinate space. Reading shape.left/.top directly for a grouped shape
+# gives the wrong answer unless that grid is mapped back onto the slide.
+# This is why grouped elements (icon+pill+label bundles, SmartArt-style
+# graphics, etc.) render offset while top-level shapes line up fine.
+def get_group_xfrm(group_shape):
+    """Returns the group's (off, ext, chOff, chExt) in EMUs, or None if absent."""
+    try:
+        grpSpPr = group_shape._element.grpSpPr
+        xfrm = grpSpPr.xfrm
+        if xfrm is None:
+            return None
+        off, ext, chOff, chExt = xfrm.off, xfrm.ext, xfrm.chOff, xfrm.chExt
+        if None in (off, ext, chOff, chExt):
+            return None
+        return {
+            "off_x": off.x, "off_y": off.y,
+            "ext_cx": ext.cx, "ext_cy": ext.cy,
+            "chOff_x": chOff.x, "chOff_y": chOff.y,
+            "chExt_cx": chExt.cx, "chExt_cy": chExt.cy,
+        }
+    except Exception:
+        return None
+
+def map_to_slide_coords(local_left, local_top, local_width, local_height, transform_stack):
+    """Applies a stack of group transforms (outermost group first) to convert
+    a shape's locally-defined coordinates into absolute slide EMUs."""
+    x, y, cx, cy = local_left, local_top, local_width, local_height
+    for t in transform_stack:
+        scale_x = t["ext_cx"] / t["chExt_cx"] if t["chExt_cx"] else 1
+        scale_y = t["ext_cy"] / t["chExt_cy"] if t["chExt_cy"] else 1
+        x = t["off_x"] + (x - t["chOff_x"]) * scale_x
+        y = t["off_y"] + (y - t["chOff_y"]) * scale_y
+        cx = cx * scale_x
+        cy = cy * scale_y
+    return x, y, cx, cy
+
+# -------------------------------------------------------------------
+# LAYER 1: BATCHED BLANK BACKGROUND GENERATOR (ONE LIBREOFFICE CALL PER DECK)
+# -------------------------------------------------------------------
+# Previously this ran once PER SLIDE - each call re-converted the ENTIRE
+# deck to PDF just to keep a single page and discard the rest. For an
+# N-slide deck that meant N full-deck LibreOffice conversions. This version
+# converts the whole (blanked) deck to PDF exactly once and slices every
+# page out of that single PDF.
+def render_deck_backgrounds(pptx_path: str, output_dir: str) -> list:
     soffice_path = find_soffice_binary()
     if not soffice_path:
-        return ""
+        return []
 
+    blank_pptx_path, pdf_path = None, None
     try:
         blank_prs = Presentation(pptx_path)
         for slide in blank_prs.slides:
@@ -151,7 +205,6 @@ def render_blank_slide_background(pptx_path: str, slide_index: int, output_dir: 
                         clear_text_recursive(shape.shapes)
                     elif shape.has_text_frame:
                         shape.text_frame.text = ""
-
             clear_text_recursive(slide.shapes)
 
         blank_pptx_path = os.path.join(output_dir, f"blank_{uuid.uuid4().hex}.pptx")
@@ -161,36 +214,36 @@ def render_blank_slide_background(pptx_path: str, slide_index: int, output_dir: 
             [soffice_path, "--headless", "--convert-to", "pdf", "--outdir", output_dir, blank_pptx_path],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=30
+            timeout=90,
         )
-        
+
         pdf_name = os.path.splitext(os.path.basename(blank_pptx_path))[0] + ".pdf"
         pdf_path = os.path.join(output_dir, pdf_name)
 
+        img_paths = []
         if os.path.exists(pdf_path):
             doc = fitz.open(pdf_path)
-            if slide_index < len(doc):
-                page = doc.load_page(slide_index)
+            for i in range(len(doc)):
+                page = doc.load_page(i)
                 pix = page.get_pixmap(dpi=150)
-                img_path = os.path.join(output_dir, f"bg_slide_{slide_index}_{uuid.uuid4().hex[:6]}.jpg")
+                img_path = os.path.join(output_dir, f"bg_slide_{i}_{uuid.uuid4().hex[:6]}.jpg")
                 pix.save(img_path)
-                doc.close()
-                
+                img_paths.append(img_path)
+            doc.close()
+        return img_paths
+    except Exception as e:
+        print(f"[Layer 1 Error] Exception during rendering: {e}")
+        return []
+    finally:
+        for p in (blank_pptx_path, pdf_path):
+            if p and os.path.exists(p):
                 try:
-                    os.remove(blank_pptx_path)
-                    os.remove(pdf_path)
+                    os.remove(p)
                 except Exception:
                     pass
 
-                return img_path
-            doc.close()
-    except Exception as e:
-        print(f"[Layer 1 Error] Exception during rendering: {e}")
-    
-    return ""
-
 # -------------------------------------------------------------------
-# LAYER 2: RECURSIVE TEXT & STYLE EXTRACTION (MATCHED SHAPE INDEXING)
+# LAYER 2: RECURSIVE TEXT & STYLE EXTRACTION (GROUP-TRANSFORM AWARE)
 # -------------------------------------------------------------------
 def extract_text_properties(prs: Presentation, pptx_path: str):
     slide_width = prs.slide_width
@@ -199,11 +252,13 @@ def extract_text_properties(prs: Presentation, pptx_path: str):
 
     palette = extract_theme_palette(pptx_path)
 
-    def process_shape_tree(shape, slide_elements, shape_id_counter):
-        # Recurse into Group Shapes
+    def process_shape_tree(shape, slide_elements, shape_id_counter, transform_stack):
+        # Recurse into Group Shapes, extending the transform stack
         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            xfrm = get_group_xfrm(shape)
+            child_stack = transform_stack + [xfrm] if xfrm else transform_stack
             for child in shape.shapes:
-                shape_id_counter = process_shape_tree(child, slide_elements, shape_id_counter)
+                shape_id_counter = process_shape_tree(child, slide_elements, shape_id_counter, child_stack)
             return shape_id_counter
 
         # Assign unique ID to every single shape to guarantee 1:1 index alignment
@@ -217,10 +272,15 @@ def extract_text_properties(prs: Presentation, pptx_path: str):
         if not text_content.strip():
             return shape_id_counter
 
-        left_pct = (shape.left / slide_width) * 100 if shape.left else 0
-        top_pct = (shape.top / slide_height) * 100 if shape.top else 0
-        width_pct = (shape.width / slide_width) * 100 if shape.width else 20
-        height_val = shape.height if shape.height else (slide_height * 0.1)
+        # Resolve TRUE slide-relative geometry, correcting for any group nesting
+        abs_left, abs_top, abs_width, abs_height = map_to_slide_coords(
+            shape.left or 0, shape.top or 0, shape.width or 0, shape.height or 0, transform_stack
+        )
+
+        left_pct = (abs_left / slide_width) * 100 if slide_width else 0
+        top_pct = (abs_top / slide_height) * 100 if slide_height else 0
+        width_pct = (abs_width / slide_width) * 100 if abs_width else 20
+        height_val = abs_height if abs_height else (slide_height * 0.1)
         height_pct = (height_val / slide_height) * 100
 
         font_size = 18.0
@@ -267,7 +327,7 @@ def extract_text_properties(prs: Presentation, pptx_path: str):
                         is_bold = run.font.bold
                     if run.font.italic is not None:
                         is_italic = run.font.italic
-                    
+
                     font_color = get_exact_run_color(run, palette, font_color)
                     break
 
@@ -293,7 +353,7 @@ def extract_text_properties(prs: Presentation, pptx_path: str):
         slide_elements = []
         counter = 0
         for shape in slide.shapes:
-            counter = process_shape_tree(shape, slide_elements, counter)
+            counter = process_shape_tree(shape, slide_elements, counter, [])
 
         slides_data.append({
             "slide_index": slide_idx,
@@ -311,7 +371,6 @@ def extract_text_properties(prs: Presentation, pptx_path: str):
 def apply_text_updates(pptx_path: str, updates: list, output_path: str):
     prs = Presentation(pptx_path)
 
-    # Convert update list to dictionary lookup: updates_map[shape_idx] = new_text
     updates_by_slide = {}
     for update in updates:
         s_idx = update["slide_index"]
@@ -334,7 +393,6 @@ def apply_text_updates(pptx_path: str, updates: list, output_path: str):
             tf = shape.text_frame
             tf.word_wrap = True
 
-            # Clear stale autofit tags from XML
             try:
                 bodyPr = tf._txBody.find('{http://schemas.openxmlformats.org/drawingml/2006/main}bodyPr')
                 if bodyPr is not None:
@@ -355,7 +413,6 @@ def apply_text_updates(pptx_path: str, updates: list, output_path: str):
                     p = tf.add_paragraph()
 
                 if p.runs:
-                    # Update text in existing run WITHOUT wiping font size or color
                     r0 = p.runs[0]
                     r0.text = line
                     for r in p.runs[1:]:
@@ -363,7 +420,6 @@ def apply_text_updates(pptx_path: str, updates: list, output_path: str):
                 else:
                     p.text = line
 
-            # Clear trailing unused paragraphs
             if len(lines) < len(paragraphs):
                 for extra_p in paragraphs[len(lines):]:
                     for r in extra_p.runs:
@@ -380,6 +436,63 @@ def apply_text_updates(pptx_path: str, updates: list, output_path: str):
                 counter = update_shape_tree(shape, counter, slide_updates)
 
     prs.save(output_path)
+
+# -------------------------------------------------------------------
+# TEMP FILE / SESSION CLEANUP
+# -------------------------------------------------------------------
+# Every upload creates: the uploaded .pptx, a blanked copy (removed right
+# after conversion above), a converted .pdf (also removed above), and one
+# .jpg background per slide - plus the session's saved "_fixed.pptx" output.
+# None of these were ever deleted. This sweep runs on a timer and removes
+# anything older than SESSION_TTL_SECONDS, plus the matching SESSION_CACHE
+# entries so a stale file_id can't be reused after cleanup.
+def cleanup_expired_sessions():
+    now = time.time()
+    temp_dir = tempfile.gettempdir()
+
+    expired_ids = [
+        fid for fid, meta in SESSION_CACHE.items()
+        if now - meta["created_at"] > SESSION_TTL_SECONDS
+    ]
+    for fid in expired_ids:
+        meta = SESSION_CACHE.pop(fid, None)
+        if not meta:
+            continue
+        for suffix in ("", "_fixed"):
+            candidate = os.path.join(temp_dir, f"{fid}{suffix}.pptx")
+            if os.path.exists(candidate):
+                try:
+                    os.remove(candidate)
+                except Exception:
+                    pass
+
+    # Also sweep orphaned background images / stray pptx-pdf artifacts that
+    # are older than the TTL, in case a request died mid-flight before its
+    # own cleanup ran.
+    try:
+        for fname in os.listdir(temp_dir):
+            if not (fname.startswith("bg_slide_") or fname.startswith("blank_")):
+                continue
+            fpath = os.path.join(temp_dir, fname)
+            try:
+                if now - os.path.getmtime(fpath) > SESSION_TTL_SECONDS:
+                    os.remove(fpath)
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"[Cleanup Warning] {e}")
+
+async def cleanup_loop():
+    while True:
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+        try:
+            cleanup_expired_sessions()
+        except Exception as e:
+            print(f"[Cleanup Loop Error] {e}")
+
+@app.on_event("startup")
+async def start_cleanup_task():
+    asyncio.create_task(cleanup_loop())
 
 # -------------------------------------------------------------------
 # ROUTES & UI
@@ -399,7 +512,7 @@ def serve_ui():
         input[type="file"] { background: #0f172a; padding: 10px; border-radius: 6px; border: 1px solid #475569; color: #fff; }
         button { background: #f16917; color: white; border: none; padding: 10px 20px; border-radius: 6px; font-weight: 600; cursor: pointer; }
         button:hover { background: #e05806; }
-        
+
         .canvas-wrapper {
           position: relative;
           width: 100%;
@@ -446,7 +559,7 @@ def serve_ui():
     <body>
       <div class="container">
         <h2>GoToSlide Editor (Strict Synchronized Save)</h2>
-        
+
         <div class="card">
           <input type="file" id="pptFile" accept=".pptx" />
           <button onclick="uploadPPT()">Upload PPTX</button>
@@ -507,14 +620,14 @@ def serve_ui():
             const fontVwScale = (el.fontSize / 18) * 1.22;
 
             html += `
-              <textarea 
+              <textarea
                 class="editable-overlay"
                 style="
-                  left: ${el.left}%; 
-                  top: ${el.top}%; 
-                  width: ${el.width}%; 
-                  height: ${el.height}%; 
-                  font-size: clamp(10px, ${fontVwScale}vw, ${el.fontSize * 1.5}px); 
+                  left: ${el.left}%;
+                  top: ${el.top}%;
+                  width: ${el.width}%;
+                  height: ${el.height}%;
+                  font-size: clamp(10px, ${fontVwScale}vw, ${el.fontSize * 1.5}px);
                   font-family: '${el.fontFamily}', sans-serif;
                   font-weight: ${el.isBold ? 'bold' : 'normal'};
                   font-style: ${el.isItalic ? 'italic' : 'normal'};
@@ -582,11 +695,13 @@ async def parse_presentation(file: UploadFile = File(...)):
     parsed_data = extract_text_properties(prs, file_path)
     parsed_data["file_id"] = file_id
 
-    for slide_data in parsed_data["slides"]:
-        bg_path = render_blank_slide_background(file_path, slide_data["slide_index"], temp_dir)
-        slide_data["bg_image"] = f"/api/bg/{os.path.basename(bg_path)}" if bg_path else ""
+    bg_paths = render_deck_backgrounds(file_path, temp_dir)
+    for i, slide_data in enumerate(parsed_data["slides"]):
+        slide_data["bg_image"] = (
+            f"/api/bg/{os.path.basename(bg_paths[i])}" if i < len(bg_paths) else ""
+        )
 
-    SESSION_CACHE[file_id] = file_path
+    SESSION_CACHE[file_id] = {"path": file_path, "created_at": time.time()}
     return parsed_data
 
 @app.get("/api/bg/{filename}")
@@ -601,11 +716,13 @@ async def save_presentation(payload: dict):
     file_id = payload.get("file_id")
     updates = payload.get("updates", [])
 
-    file_path = SESSION_CACHE.get(file_id)
-    if not file_path or not os.path.exists(file_path):
+    session = SESSION_CACHE.get(file_id)
+    if not session or not os.path.exists(session["path"]):
         raise HTTPException(status_code=404, detail="Session expired.")
 
+    file_path = session["path"]
     output_path = os.path.join(tempfile.gettempdir(), f"{file_id}_fixed.pptx")
+
     apply_text_updates(file_path, updates, output_path)
 
     return FileResponse(
